@@ -1,0 +1,1041 @@
+name: Build Rango Flasher
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Crear el proyecto
+        run: |
+          mkdir -p app
+          cat > app/build.gradle.kts <<'EOF_RANGO'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.rango.flasher"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.rango.flasher"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+
+              buildTypes {
+                  release { isMinifyEnabled = false }
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+              buildFeatures { compose = true }
+              composeOptions { kotlinCompilerExtensionVersion = "1.5.14" }
+          }
+
+          dependencies {
+              implementation(platform("androidx.compose:compose-bom:2024.06.00"))
+              implementation("androidx.compose.ui:ui")
+              implementation("androidx.compose.material3:material3")
+              implementation("androidx.compose.foundation:foundation")
+              implementation("androidx.compose.animation:animation")
+              implementation("androidx.activity:activity-compose:1.9.0")
+              implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.2")
+              implementation("androidx.core:core-ktx:1.13.1")
+          }
+          EOF_RANGO
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'EOF_RANGO'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-feature
+                  android:name="android.hardware.usb.host"
+                  android:required="false" />
+
+              <application
+                  android:allowBackup="false"
+                  android:label="@string/app_name"
+                  android:supportsRtl="true"
+                  android:theme="@style/Theme.Rango">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:launchMode="singleTop">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                      <intent-filter>
+                          <action android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED"
+                          android:resource="@xml/device_filter" />
+                  </activity>
+              </application>
+          </manifest>
+          EOF_RANGO
+          mkdir -p app/src/main/java/com/rango/flasher
+          cat > app/src/main/java/com/rango/flasher/FastbootDevice.kt <<'EOF_RANGO'
+          package com.rango.flasher
+
+          import android.hardware.usb.UsbConstants
+          import android.hardware.usb.UsbDevice
+          import android.hardware.usb.UsbDeviceConnection
+          import android.hardware.usb.UsbEndpoint
+          import android.hardware.usb.UsbInterface
+          import android.hardware.usb.UsbManager
+          import java.io.IOException
+          import java.io.InputStream
+
+          class FastbootException(message: String) : IOException(message)
+
+          /** Cliente mínimo del protocolo fastboot sobre USB (clase 0xFF, subclase 0x42, protocolo 3). */
+          class FastbootDevice private constructor(
+              private val connection: UsbDeviceConnection,
+              private val usbInterface: UsbInterface,
+              private val inEp: UsbEndpoint,
+              private val outEp: UsbEndpoint,
+          ) {
+              data class Response(val status: String, val text: String)
+
+              companion object {
+                  private const val CLASS = 0xFF
+                  private const val SUBCLASS = 0x42
+                  private const val PROTOCOL = 3
+
+                  private fun findInterface(device: UsbDevice): UsbInterface? {
+                      for (i in 0 until device.interfaceCount) {
+                          val intf = device.getInterface(i)
+                          if (intf.interfaceClass == CLASS &&
+                              intf.interfaceSubclass == SUBCLASS &&
+                              intf.interfaceProtocol == PROTOCOL
+                          ) return intf
+                      }
+                      return null
+                  }
+
+                  fun isFastboot(device: UsbDevice) = findInterface(device) != null
+
+                  fun open(manager: UsbManager, device: UsbDevice): FastbootDevice? {
+                      val intf = findInterface(device) ?: return null
+                      var inE: UsbEndpoint? = null
+                      var outE: UsbEndpoint? = null
+                      for (e in 0 until intf.endpointCount) {
+                          val ep = intf.getEndpoint(e)
+                          if (ep.type == UsbConstants.USB_ENDPOINT_XFER_BULK) {
+                              if (ep.direction == UsbConstants.USB_DIR_IN) inE = ep else outE = ep
+                          }
+                      }
+                      if (inE == null || outE == null) return null
+                      val conn = manager.openDevice(device) ?: return null
+                      if (!conn.claimInterface(intf, true)) {
+                          conn.close()
+                          return null
+                      }
+                      return FastbootDevice(conn, intf, inE, outE)
+                  }
+              }
+
+              fun close() {
+                  try {
+                      connection.releaseInterface(usbInterface)
+                  } catch (_: Exception) {
+                  }
+                  connection.close()
+              }
+
+              /** Envía un comando y espera la respuesta final (OKAY / FAIL / DATA). Los INFO llegan a [onInfo]. */
+              fun command(cmd: String, timeoutMs: Long = 10_000, onInfo: (String) -> Unit = {}): Response {
+                  val bytes = cmd.toByteArray(Charsets.US_ASCII)
+                  if (bytes.size > 64) throw FastbootException("Comando demasiado largo")
+                  writeAll(bytes, bytes.size)
+                  return readResponse(timeoutMs, onInfo)
+              }
+
+              fun getVar(name: String): String? {
+                  val r = command("getvar:$name")
+                  return if (r.status == "OKAY") r.text else null
+              }
+
+              /** Sube [size] bytes al teléfono (comando download). Después se usa flash:<partición>. */
+              fun download(input: InputStream, size: Long, onProgress: (Long) -> Unit) {
+                  val r = command("download:%08x".format(size))
+                  if (r.status != "DATA") throw FastbootException("El teléfono rechazó la descarga: ${r.text}")
+                  val buf = ByteArray(64 * 1024)
+                  var sent = 0L
+                  while (sent < size) {
+                      val want = minOf(buf.size.toLong(), size - sent).toInt()
+                      var read = 0
+                      while (read < want) {
+                          val k = input.read(buf, read, want - read)
+                          if (k < 0) throw FastbootException("El archivo terminó antes de tiempo")
+                          read += k
+                      }
+                      writeAll(buf, read)
+                      sent += read
+                      onProgress(sent)
+                  }
+                  val end = readResponse(60_000) {}
+                  if (end.status != "OKAY") throw FastbootException("Falló la descarga: ${end.text}")
+              }
+
+              private fun writeAll(data: ByteArray, length: Int) {
+                  var off = 0
+                  while (off < length) {
+                      val n = connection.bulkTransfer(outEp, data, off, length - off, 10_000)
+                      if (n <= 0) throw FastbootException("Error USB al enviar datos")
+                      off += n
+                  }
+              }
+
+              private fun readResponse(timeoutMs: Long, onInfo: (String) -> Unit): Response {
+                  val buf = ByteArray(512)
+                  var deadline = System.currentTimeMillis() + timeoutMs
+                  while (true) {
+                      val n = connection.bulkTransfer(inEp, buf, buf.size, 1000)
+                      if (n < 4) {
+                          if (System.currentTimeMillis() > deadline) throw FastbootException("Tiempo de espera agotado")
+                          continue
+                      }
+                      val status = String(buf, 0, 4, Charsets.US_ASCII)
+                      val text = String(buf, 4, n - 4, Charsets.US_ASCII).trim()
+                      when (status) {
+                          "INFO", "TEXT" -> {
+                              onInfo(text)
+                              deadline = System.currentTimeMillis() + timeoutMs
+                          }
+                          "OKAY", "FAIL", "DATA" -> return Response(status, text)
+                          else -> throw FastbootException("Respuesta desconocida: $status")
+                      }
+                  }
+              }
+          }
+          EOF_RANGO
+          mkdir -p app/src/main/java/com/rango/flasher
+          cat > app/src/main/java/com/rango/flasher/MainActivity.kt <<'EOF_RANGO'
+          package com.rango.flasher
+
+          import android.content.BroadcastReceiver
+          import android.content.Context
+          import android.content.Intent
+          import android.content.IntentFilter
+          import android.hardware.usb.UsbManager
+          import android.os.Bundle
+          import androidx.activity.ComponentActivity
+          import androidx.activity.compose.rememberLauncherForActivityResult
+          import androidx.activity.compose.setContent
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.activity.viewModels
+          import androidx.compose.animation.AnimatedVisibility
+          import androidx.compose.animation.core.FastOutSlowInEasing
+          import androidx.compose.animation.core.LinearEasing
+          import androidx.compose.animation.core.RepeatMode
+          import androidx.compose.animation.core.animateFloat
+          import androidx.compose.animation.core.animateFloatAsState
+          import androidx.compose.animation.core.infiniteRepeatable
+          import androidx.compose.animation.core.rememberInfiniteTransition
+          import androidx.compose.animation.core.tween
+          import androidx.compose.animation.animateColorAsState
+          import androidx.compose.animation.fadeIn
+          import androidx.compose.animation.slideInVertically
+          import androidx.compose.foundation.Canvas
+          import androidx.compose.foundation.background
+          import androidx.compose.foundation.border
+          import androidx.compose.foundation.clickable
+          import androidx.compose.foundation.horizontalScroll
+          import androidx.compose.foundation.interaction.MutableInteractionSource
+          import androidx.compose.foundation.interaction.collectIsPressedAsState
+          import androidx.compose.foundation.layout.Arrangement
+          import androidx.compose.foundation.layout.Box
+          import androidx.compose.foundation.layout.Column
+          import androidx.compose.foundation.layout.Row
+          import androidx.compose.foundation.layout.Spacer
+          import androidx.compose.foundation.layout.fillMaxHeight
+          import androidx.compose.foundation.layout.fillMaxSize
+          import androidx.compose.foundation.layout.fillMaxWidth
+          import androidx.compose.foundation.layout.height
+          import androidx.compose.foundation.layout.padding
+          import androidx.compose.foundation.layout.size
+          import androidx.compose.foundation.layout.width
+          import androidx.compose.foundation.lazy.LazyColumn
+          import androidx.compose.foundation.lazy.items
+          import androidx.compose.foundation.lazy.rememberLazyListState
+          import androidx.compose.foundation.rememberScrollState
+          import androidx.compose.foundation.shape.CircleShape
+          import androidx.compose.foundation.shape.RoundedCornerShape
+          import androidx.compose.foundation.verticalScroll
+          import androidx.compose.material3.AlertDialog
+          import androidx.compose.material3.MaterialTheme
+          import androidx.compose.material3.OutlinedTextField
+          import androidx.compose.material3.OutlinedTextFieldDefaults
+          import androidx.compose.material3.Surface
+          import androidx.compose.material3.Text
+          import androidx.compose.material3.TextButton
+          import androidx.compose.material3.darkColorScheme
+          import androidx.compose.runtime.Composable
+          import androidx.compose.runtime.LaunchedEffect
+          import androidx.compose.runtime.getValue
+          import androidx.compose.runtime.mutableStateOf
+          import androidx.compose.runtime.remember
+          import androidx.compose.runtime.setValue
+          import androidx.compose.ui.Alignment
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.draw.alpha
+          import androidx.compose.ui.draw.clip
+          import androidx.compose.ui.draw.scale
+          import androidx.compose.ui.geometry.Offset
+          import androidx.compose.ui.graphics.Brush
+          import androidx.compose.ui.graphics.Color
+          import androidx.compose.ui.graphics.TileMode
+          import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+          import androidx.compose.ui.platform.LocalHapticFeedback
+          import androidx.compose.ui.text.TextStyle
+          import androidx.compose.ui.text.font.FontFamily
+          import androidx.compose.ui.text.font.FontWeight
+          import androidx.compose.ui.text.style.TextOverflow
+          import androidx.compose.ui.unit.Dp
+          import androidx.compose.ui.unit.dp
+          import androidx.compose.ui.unit.sp
+          import androidx.core.content.ContextCompat
+
+          private val Bg1 = Color(0xFF0B0A1A)
+          private val Bg2 = Color(0xFF16112E)
+          private val Violet = Color(0xFF8B5CF6)
+          private val Cyan = Color(0xFF22D3EE)
+          private val Pink = Color(0xFFF472B6)
+          private val Green = Color(0xFF34D399)
+          private val Red = Color(0xFFF87171)
+          private val Amber = Color(0xFFFBBF24)
+          private val Slate = Color(0xFF94A3B8)
+
+          class MainActivity : ComponentActivity() {
+              private val vm: MainViewModel by viewModels()
+
+              private val receiver = object : BroadcastReceiver() {
+                  override fun onReceive(context: Context, intent: Intent) {
+                      when (intent.action) {
+                          MainViewModel.ACTION_USB_PERMISSION -> vm.refresh()
+                          UsbManager.ACTION_USB_DEVICE_DETACHED -> vm.onDetached()
+                      }
+                  }
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val filter = IntentFilter().apply {
+                      addAction(MainViewModel.ACTION_USB_PERMISSION)
+                      addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
+                  }
+                  ContextCompat.registerReceiver(this, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+                  setContent {
+                      MaterialTheme(
+                          colorScheme = darkColorScheme(
+                              primary = Violet,
+                              background = Bg1,
+                              surface = Bg1,
+                              onSurface = Color.White,
+                          )
+                      ) {
+                          RangoApp(vm)
+                      }
+                  }
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  vm.refresh()
+              }
+
+              override fun onNewIntent(intent: Intent) {
+                  super.onNewIntent(intent)
+                  vm.refresh()
+              }
+
+              override fun onDestroy() {
+                  unregisterReceiver(receiver)
+                  super.onDestroy()
+              }
+          }
+
+          private fun Modifier.glass(
+              radius: Dp = 20.dp,
+              borderColors: List<Color> = listOf(Color(0x55FFFFFF), Color(0x11FFFFFF)),
+          ): Modifier = this
+              .clip(RoundedCornerShape(radius))
+              .background(Color(0x14FFFFFF))
+              .border(1.dp, Brush.linearGradient(borderColors), RoundedCornerShape(radius))
+
+          @Composable
+          fun RangoApp(vm: MainViewModel) {
+              val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+                  if (uri != null) vm.pickFile(uri)
+              }
+              val haptic = LocalHapticFeedback.current
+              var confirm by remember { mutableStateOf(false) }
+              var started by remember { mutableStateOf(false) }
+              LaunchedEffect(Unit) { started = true }
+
+              Surface(Modifier.fillMaxSize(), color = Color.Transparent) {
+                  Box(Modifier.fillMaxSize()) {
+                      AnimatedBackground()
+                      AnimatedVisibility(
+                          visible = started,
+                          enter = fadeIn(tween(700)) + slideInVertically(tween(700)) { it / 10 }
+                      ) {
+                          Column(
+                              Modifier
+                                  .fillMaxSize()
+                                  .verticalScroll(rememberScrollState())
+                                  .padding(horizontal = 18.dp, vertical = 16.dp),
+                              verticalArrangement = Arrangement.spacedBy(14.dp)
+                          ) {
+                              Header()
+                              StatusCard(vm)
+                              FileCard(vm) { picker.launch(arrayOf("*/*")) }
+                              PartitionSection(vm) { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove) }
+                              ProgressSection(vm)
+                              FlashButton(enabled = vm.canFlash) {
+                                  haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                  confirm = true
+                              }
+                              ActionsRow(vm)
+                              TerminalCard(vm)
+                          }
+                      }
+                  }
+              }
+
+              if (confirm) {
+                  AlertDialog(
+                      onDismissRequest = { confirm = false },
+                      containerColor = Color(0xFF1A1533),
+                      titleContentColor = Color.White,
+                      textContentColor = Color(0xFFCBD5E1),
+                      title = { Text("¿Flashear?", fontWeight = FontWeight.Bold) },
+                      text = {
+                          Text(
+                              "Vas a escribir «${vm.fileName}» en la partición «${vm.partition}». " +
+                                  "Un archivo equivocado puede dejar el teléfono sin arrancar."
+                          )
+                      },
+                      confirmButton = {
+                          TextButton(onClick = { confirm = false; vm.flash() }) {
+                              Text("⚡ Flashear", color = Cyan, fontWeight = FontWeight.Bold)
+                          }
+                      },
+                      dismissButton = {
+                          TextButton(onClick = { confirm = false }) { Text("Cancelar", color = Slate) }
+                      }
+                  )
+              }
+          }
+
+          @Composable
+          private fun AnimatedBackground() {
+              val t = rememberInfiniteTransition(label = "bg")
+              val a by t.animateFloat(
+                  0f, 1f,
+                  infiniteRepeatable(tween(9000, easing = LinearEasing), RepeatMode.Reverse),
+                  label = "a"
+              )
+              Canvas(Modifier.fillMaxSize()) {
+                  drawRect(Brush.verticalGradient(listOf(Bg1, Bg2)))
+                  val r1 = size.width * 0.9f
+                  val c1 = Offset(size.width * (0.1f + 0.7f * a), size.height * 0.12f)
+                  drawCircle(
+                      Brush.radialGradient(listOf(Violet.copy(alpha = 0.40f), Color.Transparent), c1, r1),
+                      radius = r1, center = c1
+                  )
+                  val r2 = size.width * 0.8f
+                  val c2 = Offset(size.width * (0.9f - 0.7f * a), size.height * 0.85f)
+                  drawCircle(
+                      Brush.radialGradient(listOf(Cyan.copy(alpha = 0.28f), Color.Transparent), c2, r2),
+                      radius = r2, center = c2
+                  )
+                  val r3 = size.width * 0.6f
+                  val c3 = Offset(size.width * 0.5f, size.height * (0.45f + 0.15f * a))
+                  drawCircle(
+                      Brush.radialGradient(listOf(Pink.copy(alpha = 0.15f), Color.Transparent), c3, r3),
+                      radius = r3, center = c3
+                  )
+              }
+          }
+
+          @Composable
+          private fun Header() {
+              Row(verticalAlignment = Alignment.CenterVertically) {
+                  Column(Modifier.weight(1f)) {
+                      Text(
+                          "Rango Flasher",
+                          style = TextStyle(
+                              brush = Brush.linearGradient(listOf(Cyan, Violet, Pink)),
+                              fontSize = 32.sp,
+                              fontWeight = FontWeight.ExtraBold
+                          )
+                      )
+                      Text("fastboot por cable OTG", color = Slate, fontSize = 13.sp, letterSpacing = 1.sp)
+                  }
+                  Box(Modifier.glass(50.dp).padding(horizontal = 12.dp, vertical = 6.dp)) {
+                      Text("v1.0", color = Cyan, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                  }
+              }
+          }
+
+          @Composable
+          private fun PulseOrb(color: Color) {
+              val t = rememberInfiniteTransition(label = "orb")
+              val s by t.animateFloat(
+                  1f, 2.4f,
+                  infiniteRepeatable(tween(1500, easing = FastOutSlowInEasing), RepeatMode.Restart),
+                  label = "s"
+              )
+              val al by t.animateFloat(
+                  0.55f, 0f,
+                  infiniteRepeatable(tween(1500, easing = LinearEasing), RepeatMode.Restart),
+                  label = "al"
+              )
+              Canvas(Modifier.size(30.dp)) {
+                  val base = size.minDimension * 0.22f
+                  drawCircle(color.copy(alpha = al), radius = base * s)
+                  drawCircle(color, radius = base)
+              }
+          }
+
+          @Composable
+          private fun StatusCard(vm: MainViewModel) {
+              val orb = when {
+                  vm.busy -> Amber
+                  vm.connected -> Green
+                  else -> Slate
+              }
+              val border = if (vm.connected) listOf(Green.copy(alpha = 0.8f), Cyan.copy(alpha = 0.25f))
+              else listOf(Color(0x55FFFFFF), Color(0x11FFFFFF))
+              Column(Modifier.fillMaxWidth().glass(borderColors = border).padding(16.dp)) {
+                  Row(verticalAlignment = Alignment.CenterVertically) {
+                      PulseOrb(orb)
+                      Spacer(Modifier.width(6.dp))
+                      Text(
+                          vm.status,
+                          color = if (vm.connected) Green else Color(0xFFE2E8F0),
+                          fontWeight = FontWeight.SemiBold,
+                          fontSize = 15.sp,
+                          modifier = Modifier.weight(1f)
+                      )
+                  }
+                  AnimatedVisibility(vm.info.isNotEmpty()) {
+                      Column(Modifier.padding(top = 12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                          vm.info.chunked(2).forEach { pair ->
+                              Row(Modifier.fillMaxWidth()) {
+                                  pair.forEach { (k, v) ->
+                                      Column(Modifier.weight(1f)) {
+                                          Text(k, color = Slate, fontSize = 11.sp)
+                                          Text(v, color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                                      }
+                                  }
+                                  if (pair.size == 1) Spacer(Modifier.weight(1f))
+                              }
+                          }
+                      }
+                  }
+              }
+          }
+
+          @Composable
+          private fun FileCard(vm: MainViewModel, onClick: () -> Unit) {
+              val has = vm.fileName != null
+              Row(
+                  Modifier
+                      .fillMaxWidth()
+                      .glass(borderColors = if (has) listOf(Violet, Cyan.copy(alpha = 0.3f)) else listOf(Color(0x55FFFFFF), Color(0x11FFFFFF)))
+                      .clickable(enabled = !vm.busy, onClick = onClick)
+                      .padding(14.dp),
+                  verticalAlignment = Alignment.CenterVertically
+              ) {
+                  Box(
+                      Modifier.size(46.dp).clip(RoundedCornerShape(14.dp))
+                          .background(Brush.linearGradient(listOf(Violet, Cyan))),
+                      contentAlignment = Alignment.Center
+                  ) { Text(if (has) "✓" else "📦", fontSize = 22.sp, color = Color.White) }
+                  Spacer(Modifier.width(12.dp))
+                  Column(Modifier.weight(1f)) {
+                      Text(
+                          vm.fileName ?: "Elegir archivo .img",
+                          color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp,
+                          maxLines = 1, overflow = TextOverflow.Ellipsis
+                      )
+                      Text(
+                          if (has) "${vm.fileSize / 1_048_576} MB · toca para cambiar" else "Toca para buscarlo en tu teléfono",
+                          color = Slate, fontSize = 12.sp
+                      )
+                  }
+              }
+          }
+
+          @Composable
+          private fun PartChip(text: String, selected: Boolean, onClick: () -> Unit) {
+              val bg by animateColorAsState(if (selected) Violet else Color(0x22FFFFFF), label = "chip")
+              Box(
+                  Modifier.clip(RoundedCornerShape(50)).background(bg).clickable(onClick = onClick)
+                      .padding(horizontal = 16.dp, vertical = 9.dp)
+              ) {
+                  Text(
+                      text,
+                      color = if (selected) Color.White else Color(0xFFCBD5E1),
+                      fontSize = 13.sp, fontWeight = FontWeight.SemiBold
+                  )
+              }
+          }
+
+          @Composable
+          private fun PartitionSection(vm: MainViewModel, onTick: () -> Unit) {
+              Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                  OutlinedTextField(
+                      value = vm.partition,
+                      onValueChange = { vm.partition = it },
+                      label = { Text("Partición") },
+                      singleLine = true,
+                      shape = RoundedCornerShape(16.dp),
+                      modifier = Modifier.fillMaxWidth(),
+                      colors = OutlinedTextFieldDefaults.colors(
+                          focusedTextColor = Color.White,
+                          unfocusedTextColor = Color.White,
+                          cursorColor = Cyan,
+                          focusedBorderColor = Violet,
+                          unfocusedBorderColor = Color(0x33FFFFFF),
+                          focusedLabelColor = Violet,
+                          unfocusedLabelColor = Slate,
+                      )
+                  )
+                  Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                      listOf("boot", "init_boot", "vendor_boot", "dtbo", "recovery", "vbmeta").forEach {
+                          PartChip(it, vm.partition.trim() == it) { vm.partition = it; onTick() }
+                      }
+                  }
+              }
+          }
+
+          @Composable
+          private fun ProgressSection(vm: MainViewModel) {
+              val p = vm.progress
+              AnimatedVisibility(visible = p != null || vm.busy) {
+                  val anim by animateFloatAsState(p ?: 0f, tween(300), label = "p")
+                  val t = rememberInfiniteTransition(label = "busy")
+                  val pulse by t.animateFloat(
+                      0.4f, 1f,
+                      infiniteRepeatable(tween(800), RepeatMode.Reverse),
+                      label = "pulse"
+                  )
+                  Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                      Row {
+                          Text(
+                              if (p != null) "Enviando al teléfono…" else "⏳ Trabajando…",
+                              color = Color(0xFFE2E8F0), fontSize = 13.sp,
+                              modifier = Modifier.weight(1f).alpha(if (p != null) 1f else pulse)
+                          )
+                          if (p != null) Text("${(anim * 100).toInt()}%", color = Cyan, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                      }
+                      Box(Modifier.fillMaxWidth().height(10.dp).clip(CircleShape).background(Color(0x22FFFFFF))) {
+                          Box(
+                              Modifier
+                                  .fillMaxWidth(if (p != null) anim.coerceIn(0f, 1f) else pulse)
+                                  .fillMaxHeight()
+                                  .clip(CircleShape)
+                                  .background(Brush.horizontalGradient(listOf(Cyan, Violet, Pink)))
+                          )
+                      }
+                  }
+              }
+          }
+
+          @Composable
+          private fun FlashButton(enabled: Boolean, onClick: () -> Unit) {
+              val src = remember { MutableInteractionSource() }
+              val pressed by src.collectIsPressedAsState()
+              val sc by animateFloatAsState(if (pressed) 0.96f else 1f, label = "press")
+              val t = rememberInfiniteTransition(label = "btn")
+              val shift by t.animateFloat(
+                  0f, 900f,
+                  infiniteRepeatable(tween(3500, easing = LinearEasing), RepeatMode.Restart),
+                  label = "shift"
+              )
+              val brush = if (enabled) Brush.linearGradient(
+                  listOf(Violet, Cyan, Pink, Violet),
+                  start = Offset(shift, 0f), end = Offset(shift + 900f, 0f), tileMode = TileMode.Repeated
+              ) else Brush.horizontalGradient(listOf(Color(0xFF2A2840), Color(0xFF2A2840)))
+              Box(
+                  Modifier
+                      .fillMaxWidth()
+                      .height(58.dp)
+                      .scale(sc)
+                      .clip(RoundedCornerShape(20.dp))
+                      .background(brush)
+                      .clickable(interactionSource = src, indication = null, enabled = enabled, onClick = onClick),
+                  contentAlignment = Alignment.Center
+              ) {
+                  Text(
+                      if (enabled) "⚡  Flashear" else "Flashear",
+                      color = if (enabled) Color.White else Color(0xFF6B7280),
+                      fontSize = 18.sp, fontWeight = FontWeight.ExtraBold, letterSpacing = 1.sp
+                  )
+              }
+          }
+
+          @Composable
+          private fun GlassPill(text: String, enabled: Boolean, onClick: () -> Unit) {
+              Box(
+                  Modifier
+                      .alpha(if (enabled) 1f else 0.4f)
+                      .glass(50.dp)
+                      .clickable(enabled = enabled, onClick = onClick)
+                      .padding(horizontal = 16.dp, vertical = 11.dp)
+              ) {
+                  Text(text, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+              }
+          }
+
+          @Composable
+          private fun ActionsRow(vm: MainViewModel) {
+              val on = vm.connected && !vm.busy
+              Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                  Text("REINICIAR / HERRAMIENTAS", color = Slate, fontSize = 11.sp, letterSpacing = 1.5.sp)
+                  Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                      GlassPill("🔄 Sistema", on) { vm.reboot("reboot") }
+                      GlassPill("⚙️ Bootloader", on) { vm.reboot("reboot-bootloader") }
+                      GlassPill("🛠️ Recovery", on) { vm.reboot("reboot-recovery") }
+                      GlassPill("⚡ Fastbootd", on) { vm.reboot("reboot-fastboot") }
+                      GlassPill("📋 getvar all", on) { vm.getAll() }
+                  }
+              }
+          }
+
+          @Composable
+          private fun TerminalCard(vm: MainViewModel) {
+              val listState = rememberLazyListState()
+              LaunchedEffect(vm.log.size) {
+                  if (vm.log.isNotEmpty()) listState.animateScrollToItem(vm.log.size - 1)
+              }
+              Column(
+                  Modifier
+                      .fillMaxWidth()
+                      .clip(RoundedCornerShape(20.dp))
+                      .background(Color(0xCC05050F))
+                      .border(1.dp, Color(0x22FFFFFF), RoundedCornerShape(20.dp))
+              ) {
+                  Row(Modifier.padding(horizontal = 14.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                      listOf(Red, Amber, Green).forEach {
+                          Box(Modifier.size(9.dp).clip(CircleShape).background(it))
+                          Spacer(Modifier.width(6.dp))
+                      }
+                      Spacer(Modifier.width(4.dp))
+                      Text("registro", color = Slate, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
+                  }
+                  Box(Modifier.height(240.dp).padding(horizontal = 14.dp).padding(bottom = 12.dp)) {
+                      if (vm.log.isEmpty()) {
+                          Text(
+                              "$ esperando acciones…",
+                              color = Color(0xFF475569), fontFamily = FontFamily.Monospace, fontSize = 12.sp
+                          )
+                      }
+                      LazyColumn(state = listState) {
+                          items(vm.log) { line ->
+                              val c = when {
+                                  line.startsWith("✔") -> Green
+                                  line.startsWith("✖") -> Red
+                                  line.startsWith("▶") -> Cyan
+                                  else -> Color(0xFFCBD5E1)
+                              }
+                              Text(line, color = c, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
+                          }
+                      }
+                  }
+              }
+          }
+          EOF_RANGO
+          mkdir -p app/src/main/java/com/rango/flasher
+          cat > app/src/main/java/com/rango/flasher/MainViewModel.kt <<'EOF_RANGO'
+          package com.rango.flasher
+
+          import android.app.Application
+          import android.app.PendingIntent
+          import android.content.Context
+          import android.content.Intent
+          import android.hardware.usb.UsbManager
+          import android.net.Uri
+          import android.os.Build
+          import android.provider.OpenableColumns
+          import androidx.compose.runtime.getValue
+          import androidx.compose.runtime.mutableStateListOf
+          import androidx.compose.runtime.mutableStateOf
+          import androidx.compose.runtime.setValue
+          import androidx.lifecycle.AndroidViewModel
+          import androidx.lifecycle.viewModelScope
+          import kotlinx.coroutines.Dispatchers
+          import kotlinx.coroutines.launch
+
+          class MainViewModel(app: Application) : AndroidViewModel(app) {
+
+              companion object {
+                  const val ACTION_USB_PERMISSION = "com.rango.flasher.USB_PERMISSION"
+                  private val KNOWN_PARTITIONS = listOf("boot", "init_boot", "vendor_boot", "dtbo", "recovery", "vbmeta")
+              }
+
+              var status by mutableStateOf("Conecta un teléfono en modo fastboot con un cable OTG")
+                  private set
+              var connected by mutableStateOf(false)
+                  private set
+              var busy by mutableStateOf(false)
+                  private set
+              var progress by mutableStateOf<Float?>(null)
+                  private set
+              var fileName by mutableStateOf<String?>(null)
+                  private set
+              var fileSize by mutableStateOf(0L)
+                  private set
+              var info by mutableStateOf<List<Pair<String, String>>>(emptyList())
+                  private set
+              var partition by mutableStateOf("boot")
+              val log = mutableStateListOf<String>()
+
+              private var fileUri by mutableStateOf<Uri?>(null)
+              private var device: FastbootDevice? = null
+              private var usbName: String? = null
+
+              val canFlash: Boolean
+                  get() = connected && !busy && fileUri != null && partition.isNotBlank()
+
+              private val ctx get() = getApplication<Application>()
+
+              fun addLog(msg: String) {
+                  log.add(msg)
+                  if (log.size > 500) repeat(100) { log.removeAt(0) }
+              }
+
+              /** Busca un teléfono en fastboot, pide permiso USB y lo abre. */
+              fun refresh() {
+                  if (busy) return
+                  val manager = ctx.getSystemService(Context.USB_SERVICE) as UsbManager
+                  val dev = manager.deviceList.values.firstOrNull { FastbootDevice.isFastboot(it) }
+                  if (dev == null) {
+                      disconnect()
+                      status = "Conecta un teléfono en modo fastboot con un cable OTG"
+                      return
+                  }
+                  if (device != null && usbName == dev.deviceName) return
+                  if (!manager.hasPermission(dev)) {
+                      status = "Acepta el permiso USB que aparece en pantalla"
+                      val flags = if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0
+                      val pi = PendingIntent.getBroadcast(
+                          ctx, 0, Intent(ACTION_USB_PERMISSION).setPackage(ctx.packageName), flags
+                      )
+                      manager.requestPermission(dev, pi)
+                      return
+                  }
+                  val d = FastbootDevice.open(manager, dev)
+                  if (d == null) {
+                      status = "No pude abrir el teléfono (cierra otras apps USB y reconecta)"
+                      return
+                  }
+                  device = d
+                  usbName = dev.deviceName
+                  connected = true
+                  status = "Conectado en modo fastboot"
+                  launchOp("leer información") { loadInfo(it) }
+              }
+
+              fun onDetached() {
+                  disconnect()
+                  status = "Teléfono desconectado"
+              }
+
+              private fun disconnect() {
+                  device?.close()
+                  device = null
+                  usbName = null
+                  connected = false
+                  info = emptyList()
+              }
+
+              private fun loadInfo(d: FastbootDevice) {
+                  val keys = listOf(
+                      "product" to "Producto",
+                      "variant" to "Variante",
+                      "current-slot" to "Slot actual",
+                      "unlocked" to "Bootloader desbloqueado",
+                      "is-userspace" to "Fastbootd",
+                      "max-download-size" to "Descarga máxima",
+                  )
+                  val out = mutableListOf<Pair<String, String>>()
+                  for ((k, label) in keys) {
+                      val v = d.getVar(k)
+                      if (!v.isNullOrBlank()) out += label to v
+                  }
+                  info = out
+              }
+
+              private fun launchOp(title: String, block: (FastbootDevice) -> Unit) {
+                  val d = device
+                  if (d == null) {
+                      addLog("✖ No hay ningún teléfono conectado")
+                      return
+                  }
+                  if (busy) return
+                  busy = true
+                  progress = null
+                  viewModelScope.launch(Dispatchers.IO) {
+                      try {
+                          addLog("▶ $title")
+                          block(d)
+                          addLog("✔ listo")
+                      } catch (e: Exception) {
+                          addLog("✖ ${e.message ?: e.toString()}")
+                      } finally {
+                          busy = false
+                          progress = null
+                      }
+                  }
+              }
+
+              fun pickFile(uri: Uri) {
+                  var name = "imagen.img"
+                  var size = -1L
+                  ctx.contentResolver.query(uri, null, null, null, null)?.use { c ->
+                      if (c.moveToFirst()) {
+                          val ni = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                          val si = c.getColumnIndex(OpenableColumns.SIZE)
+                          if (ni >= 0) name = c.getString(ni) ?: name
+                          if (si >= 0 && !c.isNull(si)) size = c.getLong(si)
+                      }
+                  }
+                  if (size <= 0) {
+                      addLog("✖ No pude leer el tamaño del archivo")
+                      return
+                  }
+                  fileUri = uri
+                  fileName = name
+                  fileSize = size
+                  val guess = name.substringBeforeLast('.').lowercase()
+                  if (guess in KNOWN_PARTITIONS) partition = guess
+              }
+
+              private fun parseSize(s: String?): Long? {
+                  if (s == null) return null
+                  val t = s.trim()
+                  return if (t.startsWith("0x", true)) t.substring(2).toLongOrNull(16) else t.toLongOrNull()
+              }
+
+              fun flash() {
+                  val uri = fileUri ?: return
+                  val part = partition.trim()
+                  val size = fileSize
+                  launchOp("flash $part") { d ->
+                      val max = parseSize(d.getVar("max-download-size"))
+                      if (max != null && size > max) {
+                          throw FastbootException(
+                              "La imagen (${size / 1_048_576} MB) supera el máximo del teléfono (${max / 1_048_576} MB). " +
+                                  "Aún no se soporta trocear imágenes."
+                          )
+                      }
+                      val input = ctx.contentResolver.openInputStream(uri)
+                          ?: throw FastbootException("No pude abrir el archivo")
+                      input.use { d.download(it, size) { sent -> progress = sent.toFloat() / size } }
+                      addLog("Escribiendo en $part…")
+                      val r = d.command("flash:$part", 120_000) { addLog(it) }
+                      if (r.status != "OKAY") throw FastbootException(r.text.ifBlank { "FAIL" })
+                  }
+              }
+
+              fun reboot(cmd: String) = launchOp(cmd) { d ->
+                  try {
+                      d.command(cmd, 5_000) { addLog(it) }
+                  } finally {
+                      disconnect()
+                  }
+              }
+
+              fun getAll() = launchOp("getvar all") { d -> d.command("getvar:all", 20_000) { addLog(it) } }
+          }
+          EOF_RANGO
+          mkdir -p app/src/main/res/values
+          cat > app/src/main/res/values/strings.xml <<'EOF_RANGO'
+          <resources>
+              <string name="app_name">Rango Flasher</string>
+          </resources>
+          EOF_RANGO
+          mkdir -p app/src/main/res/values
+          cat > app/src/main/res/values/themes.xml <<'EOF_RANGO'
+          <resources>
+              <style name="Theme.Rango" parent="android:Theme.Material.NoActionBar">
+                  <item name="android:statusBarColor">#0B0A1A</item>
+                  <item name="android:navigationBarColor">#0B0A1A</item>
+                  <item name="android:windowBackground">#0B0A1A</item>
+              </style>
+          </resources>
+          EOF_RANGO
+          mkdir -p app/src/main/res/xml
+          cat > app/src/main/res/xml/device_filter.xml <<'EOF_RANGO'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <!-- Interfaz fastboot: clase 0xFF, subclase 0x42, protocolo 3 -->
+              <usb-device class="255" subclass="66" protocol="3" />
+          </resources>
+          EOF_RANGO
+          cat > build.gradle.kts <<'EOF_RANGO'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF_RANGO
+          cat > gradle.properties <<'EOF_RANGO'
+          org.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          kotlin.code.style=official
+          EOF_RANGO
+          cat > settings.gradle.kts <<'EOF_RANGO'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "RangoFlasher"
+          include(":app")
+          EOF_RANGO
+      - name: Usar archivos .kt sueltos si existen en la raiz
+        run: |
+          for f in MainActivity.kt MainViewModel.kt FastbootDevice.kt; do
+            if [ -f "$f" ]; then cp "$f" app/src/main/java/com/rango/flasher/; fi
+          done
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+      - name: Compilar APK
+        run: gradle assembleDebug --stacktrace
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RangoFlasher-debug
+          path: app/build/outputs/apk/debug/*.apk
